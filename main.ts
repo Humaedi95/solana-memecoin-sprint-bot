@@ -25,7 +25,7 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const LAMPORTS_PER_SOL = 1_000_000_000n;
 
 // --- tunables (lamports / bps, all integers) -------------------------------
-const DIP_MIN_REAL = 10_000_000_000n; // 10 SOL real reserve before a dip buy
+const DIP_MIN_REAL = 5_000_000_000n; // 5 SOL real reserve before a dip buy
 const DIP_SIZE = 40_000_000n; // 0.04 SOL per dip buy
 const DIP_WINDOW_SLOTS = 1500;
 const DIP_LO_BPS = 500; // pullback at least 5% off the window high

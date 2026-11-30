@@ -8,11 +8,12 @@ A paper-trading bot for the [$2 Sprint: 6-Hour Solana Memecoin Paper-Trading Bot
 
 ## Strategy
 
-One long-only leg, no leverage, no shorts, at most 3 open positions:
+Two long-only legs, no leverage, no shorts, at most 5 open positions:
 
-**Breadth leg.** Buy a fresh coin the first time its real reserve crosses 3 SOL, size 0.03 SOL (the 1% cap at the crossing moment), take-profit +80%, stop-loss −5%, max hold 1000 slots — and only when ≥ 80% of its recent SOL volume was buys.
+1. **Completion leg (earns).** Buy a coin the first time its real SOL reserve reaches 30 SOL, size 0.30 SOL (the 1% cap at that reserve), stop-loss −10%, max hold 1000 slots, NO take-profit — the position rides to the bonding-curve completion, where the harness auto-closes it at the completion price. A gradual climb from 30 to 85 SOL real pays roughly +200% on price, so even a ~17% completion rate pays for the losers. SKIP the buy when the price jumped more than 30% since the previous batch: those jumps are single whale buys that complete the coin in the same slot, so the fill lands at the completion price and the trade is a guaranteed fee loss. Only gradual climbers are bought.
+2. **Breadth leg (guardrail).** Buy a fresh coin the first time its real reserve crosses 3 SOL, size 0.01 SOL, take-profit +15%, stop-loss −2%, max hold 3000 slots, only on buy-dominated flow (≥ 80% buys). It keeps the bot trading across many distinct mints while the completion leg earns.
 
-Why this shape: the dev replay showed every other shape loses. Dip-buying loses (pullbacks keep falling), buying "strong" big coins loses (they are already the top), and re-buys of a dying mint were the single biggest leak. What survives is the fat upside tail of fresh coins: ~8% of them run +80% or more, which at a tight −5% stop pays for the 90% that die — provided the round-trip fee stays low (bigger size dilutes the fixed tx fee) and the hold stays short (coins bleed ~5% every few hundred slots, so a dead coin is cut at 1000 slots, not left to rot).
+Why this shape: the dev replay showed that every entry signal that IS the price move loses — the 2-slot fill latency means the bot always buys after the move, at the new price, and then the coin mean-reverts. Dip-buying, buying "strong" big coins, and buying fresh crosses all lose a little for the same reason. The completion leg is different: it does not chase a move, it buys a coin on its way to a known, fixed payoff (the completion price), and the jump filter keeps out the ones that already arrived.
 
 Each mint is bought at most once per run.
 

@@ -22,10 +22,10 @@ const LAMPORTS_PER_SOL = 1_000_000_000n;
 // --- tunables (lamports / bps, all integers) -------------------------------
 const DIP_MIN_REAL = 5_000_000_000n; // 5 SOL real reserve before a dip buy
 const DIP_SIZE = 40_000_000n; // 0.04 SOL per dip buy
-const DIP_WINDOW_SLOTS = 1000;
+const DIP_WINDOW_SLOTS = 1500;
 const DIP_LO_BPS = 500; // pullback at least 5% off the window high
 const DIP_HI_BPS = 2000; // ... but at most 20% (deeper = dying, skip it)
-const DIP_GROWTH_BPS = 3000; // real reserve grew >= 30% over the window
+const DIP_GROWTH_BPS = 5000; // real reserve grew >= 50% over the window
 const DIP_TP_BPS = 3000; // take profit +30%
 const DIP_SL_BPS = 800; // stop loss -8%
 const DIP_MAX_HOLD_SLOTS = 5000;

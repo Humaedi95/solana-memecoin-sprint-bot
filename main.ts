@@ -1,18 +1,22 @@
 // Solana Memecoin Sprint Bot — 6-hour paper-trading on pump.fun replay data.
 //
-// Strategy (two long-only legs, no leverage, no shorts, at most 5 open positions):
-//   1. Strength leg (main): buy a coin the moment it becomes strong — real SOL
-//      reserve >= 10 SOL and >= 80% of its recent SOL volume was buys. Size
-//      0.10 SOL, TP +50%, SL -5%, max hold 5000 slots. The dev replay's
-//      winning entries were exactly these: big, buy-dominated coins; churn
-//      (busy two-sided flow) and small, sell-driven dips almost never paid.
-//   2. Breadth leg: buy a fresh coin the first time its real reserve crosses
-//      3 SOL, minimum size (0.010 SOL), TP +50%, SL -5%, also only on
-//      buy-dominated flow. It keeps the bot trading across many distinct
-//      mints (guardrail) while the strength leg does the earning.
+// Strategy: one long-only leg, no leverage, no shorts, at most 3 open positions.
 //
-//   Each mint is bought at most once per run: re-buys of a dying mint were
-//   the biggest leak in the dev replay.
+//   Breadth leg: buy a fresh coin the first time its real SOL reserve crosses
+//   3 SOL, size 0.03 SOL (the 1% cap at the crossing moment), TP +80%,
+//   SL -5%, max hold 1000 slots — and only when >= 80% of its recent SOL
+//   volume was buys.
+//
+// Why this shape: the dev replay showed every other shape loses. Dip-buying
+// loses (pullbacks keep falling), buying "strong" big coins loses (they are
+// already the top), and re-buys of a dying mint were the single biggest leak.
+// What survives is the fat upside tail of fresh coins: ~8% of them run +80%
+// or more, which at a tight -5% stop pays for the 90% that die — provided
+// the round-trip fee stays low (bigger size dilutes the fixed tx fee) and the
+// hold stays short (coins bleed ~5% every few hundred slots, so a dead coin
+// is cut at 1000 slots, not left to rot).
+//
+// Each mint is bought at most once per run.
 //
 // The bot speaks agent-fun/replay/v2: it reads a hello with its capital and
 // caps, then answers every batch with its orders for that slot. Orders decided
@@ -24,26 +28,18 @@ import { runBot } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
 // --- tunables (lamports / bps, all integers) -------------------------------
-const STR_MIN_REAL = 10_000_000_000n; // 10 SOL real reserve before a strength buy
-const STR_SIZE = 100_000_000n; // 0.10 SOL per strength buy (the 1% cap at 10 SOL)
-const STR_MIN_BUY_SHARE = 0.8; // >= 80% of recent SOL volume was buys
-const STR_TP_BPS = 5000; // take profit +50%
-const STR_SL_BPS = 500; // stop loss -5%
-const STR_MAX_HOLD_SLOTS = 5000;
-const STR_MAX_POSITIONS = 3;
-
-const BR_MIN_REAL = 3_000_000_000n; // 3 SOL real reserve: first cross
-const BR_SIZE = 10_000_000n; // 0.010 SOL per breadth buy (minimum that counts)
-const BR_MIN_BUY_SHARE = 0.8; // >= 80% of recent SOL volume was buys
-const BR_TP_BPS = 5000; // take profit +50%
-const BR_SL_BPS = 500; // stop loss -5%
-const BR_MAX_HOLD_SLOTS = 3000;
-const BR_MAX_POSITIONS = 2; // breadth never takes more than 2 of the 5 slots
+const MIN_REAL = 3_000_000_000n; // 3 SOL real reserve: first cross
+const SIZE = 30_000_000n; // 0.03 SOL per buy (the 1% cap at the crossing moment)
+const MIN_BUY_SHARE = 0.8; // >= 80% of recent SOL volume was buys
+const TP_BPS = 8000; // take profit +80%
+const SL_BPS = 500; // stop loss -5%
+const MAX_HOLD_SLOTS = 1000;
+const MAX_POSITIONS = 3;
 
 const FLOW_WINDOW_SLOTS = 1000; // window for the buy-share filter
 const SLIPPAGE_BPS = 500; // 5% max slippage on every order
 const MIN_BUY = 10_000_000n; // 0.01 SOL: smallest round trip that counts
-const MAX_OPEN = 5;
+const MAX_OPEN = 5; // harness cap (the bot self-limits to MAX_POSITIONS)
 
 // --- per-mint memory --------------------------------------------------------
 interface MintMemory {
@@ -51,19 +47,18 @@ interface MintMemory {
   reals: Array<[number, bigint]>;
   /** [slot, is_buy, sol_amount lamports] samples for buy-flow share. */
   flow: Array<[number, boolean, bigint]>;
-  crossedBreadth: boolean;
-  strongSeen: boolean;
+  crossed: boolean;
   lastBuySlot: number;
 }
 
 const memory = new Map<string, MintMemory>();
-// Mints ever bought in this run, either leg.
+// Mints ever bought in this run.
 const bought = new Set<string>();
 
 function mem(mint: string): MintMemory {
   let m = memory.get(mint);
   if (m === undefined) {
-    m = { reals: [], flow: [], crossedBreadth: false, strongSeen: false, lastBuySlot: -1_000_000_000 };
+    m = { reals: [], flow: [], crossed: false, lastBuySlot: -1_000_000_000 };
     memory.set(mint, m);
   }
   return m;
@@ -127,17 +122,12 @@ await runBot({
       const avgPrice = Number(holding.cost_lamports) / Number(holding.token_amount);
       if (avgPrice <= 0) continue;
       const chgBps = Math.floor(((p - avgPrice) / avgPrice) * 10000);
-      // Which leg owns this position? Breadth positions are the small ones.
-      const isBreadth = holding.cost_lamports <= BR_SIZE + 200_000n;
-      const tp = isBreadth ? BR_TP_BPS : STR_TP_BPS;
-      const sl = isBreadth ? BR_SL_BPS : STR_SL_BPS;
-      const hold = isBreadth ? BR_MAX_HOLD_SLOTS : STR_MAX_HOLD_SLOTS;
       const heldSlots = slot - mem(mint).lastBuySlot;
       const hasSellPending = [...state.pending.values()].some(
         (po) => po.order.side === 'sell' && po.order.mint === mint,
       );
       if (hasSellPending) continue;
-      if (chgBps >= tp || chgBps <= -sl || heldSlots >= hold) {
+      if (chgBps >= TP_BPS || chgBps <= -SL_BPS || heldSlots >= MAX_HOLD_SLOTS) {
         orders.push({
           side: 'sell',
           mint,
@@ -148,28 +138,14 @@ await runBot({
     }
 
     // --- entries: only mints that traded in this batch ----------------------
-    // Local accounting for the orders queued in this batch: the shim only
-    // records them after onBatch returns, so state.* cannot see them yet.
     let queuedBuys = 0;
     let queuedSpend = 0n;
     const queuedMints = new Set<string>();
-    let breadthQueued = 0;
-    let strengthQueued = 0;
     const openCount = state.committedPositionCount();
-    if (openCount < MAX_OPEN && orders.length < 16) {
-      const breadthOpen =
-        [...state.positions.values()].filter((h) => h.cost_lamports <= BR_SIZE + 200_000n).length +
-        [...state.pending.values()].filter(
-          (po) => po.order.side === 'buy' && BigInt(po.order.quote_lamports) <= BR_SIZE + 200_000n,
-        ).length;
-      const strengthOpen =
-        [...state.positions.values()].filter((h) => h.cost_lamports > BR_SIZE + 200_000n).length +
-        [...state.pending.values()].filter(
-          (po) => po.order.side === 'buy' && BigInt(po.order.quote_lamports) > BR_SIZE + 200_000n,
-        ).length;
+    if (openCount < MAX_POSITIONS && orders.length < 16) {
       for (const e of batch.events) {
         if (orders.length >= 16) break;
-        if (openCount + queuedBuys >= MAX_OPEN) break;
+        if (openCount + queuedBuys >= MAX_POSITIONS) break;
         if (e.event !== 'TradeEvent') continue;
         const mint = e.mint;
         if (state.positions.has(mint)) continue;
@@ -185,13 +161,17 @@ await runBot({
         const real = curve.real_quote_reserves;
         const freeCash = state.freeCashLamports() - queuedSpend;
         const txFee = state.txFeeLamports();
-        const share = buyShare(m, slot, FLOW_WINDOW_SLOTS);
 
-        // Strength leg: buy the moment the coin becomes strong.
-        const strong = real >= STR_MIN_REAL && share >= STR_MIN_BUY_SHARE;
-        if (strong && !m.strongSeen && strengthOpen + strengthQueued < STR_MAX_POSITIONS) {
+        // First cross of 3 SOL real reserve, tiny size, buy-dominated flow.
+        if (!m.crossed && real >= MIN_REAL) m.crossed = true;
+        if (!m.crossed) continue;
+        // Only the crossing batch itself buys (fresh cross, not any later dip).
+        const justCrossed =
+          real >= MIN_REAL &&
+          (m.reals.length < 2 || m.reals[m.reals.length - 2]![1] < MIN_REAL);
+        if (justCrossed && buyShare(m, slot, FLOW_WINDOW_SLOTS) >= MIN_BUY_SHARE) {
           const cap = state.maxBuyLamports(mint);
-          const spend = STR_SIZE < cap ? STR_SIZE : cap;
+          const spend = SIZE < cap ? SIZE : cap;
           if (spend >= MIN_BUY && freeCash > spend + txFee) {
             orders.push({ side: 'buy', mint, quote_lamports: spend, max_slippage_bps: SLIPPAGE_BPS });
             m.lastBuySlot = slot;
@@ -199,31 +179,6 @@ await runBot({
             queuedBuys++;
             queuedSpend += spend + txFee;
             queuedMints.add(mint);
-            strengthQueued++;
-          }
-        }
-        m.strongSeen = strong;
-
-        // Breadth leg: first cross of 3 SOL real reserve, tiny size.
-        if (!m.crossedBreadth && real >= BR_MIN_REAL) m.crossedBreadth = true;
-        if (m.crossedBreadth && breadthOpen + breadthQueued < BR_MAX_POSITIONS) {
-          // Only the crossing batch itself buys (fresh cross, not any later dip),
-          // and only when the flow is buy-dominated.
-          const justCrossed =
-            real >= BR_MIN_REAL &&
-            (m.reals.length < 2 || m.reals[m.reals.length - 2]![1] < BR_MIN_REAL);
-          if (justCrossed && share >= BR_MIN_BUY_SHARE) {
-            const cap = state.maxBuyLamports(mint);
-            const spend = BR_SIZE < cap ? BR_SIZE : cap;
-            if (spend >= MIN_BUY && freeCash > spend + txFee) {
-              orders.push({ side: 'buy', mint, quote_lamports: spend, max_slippage_bps: SLIPPAGE_BPS });
-              m.lastBuySlot = slot;
-              bought.add(mint);
-              queuedBuys++;
-              queuedSpend += spend + txFee;
-              queuedMints.add(mint);
-              breadthQueued++;
-            }
           }
         }
       }

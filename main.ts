@@ -3,10 +3,13 @@
 // Strategy (two legs, both long-only, no leverage, no shorts):
 //   1. Dip leg (main): buy a coin that pulled back 5-20% from its 1500-slot
 //      high while its real SOL reserve still grew >=50% over the same window —
-//      a live coin on sale, not a dead one. Small size, TP +50%, SL -8%.
+//      a live coin on sale, not a dead one — and only when >= 80% of its
+//      recent SOL volume was buys and its real reserve is >= 10 SOL.
+//      Small size, TP +50%, SL -5%.
 //   2. Breadth leg: buy a fresh coin the first time its real reserve crosses
-//      3 SOL, minimum size, TP +50%, SL -5% — it keeps the bot trading across
-//      many distinct mints (guardrail) while the dip leg does the earning.
+//      3 SOL, minimum size, TP +50%, SL -5%, also only on buy-dominated flow.
+//      It keeps the bot trading across many distinct mints (guardrail) while
+//      the dip leg does the earning.
 //   Each mint is bought at most once per run: re-buys of a dying mint were
 //   the biggest leak in the dev replay.
 //
@@ -22,18 +25,20 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const LAMPORTS_PER_SOL = 1_000_000_000n;
 
 // --- tunables (lamports / bps, all integers) -------------------------------
-const DIP_MIN_REAL = 5_000_000_000n; // 5 SOL real reserve before a dip buy
+const DIP_MIN_REAL = 10_000_000_000n; // 10 SOL real reserve before a dip buy
 const DIP_SIZE = 40_000_000n; // 0.04 SOL per dip buy
 const DIP_WINDOW_SLOTS = 1500;
 const DIP_LO_BPS = 500; // pullback at least 5% off the window high
 const DIP_HI_BPS = 2000; // ... but at most 20% (deeper = dying, skip it)
 const DIP_GROWTH_BPS = 5000; // real reserve grew >= 50% over the window
+const DIP_MIN_BUY_SHARE = 0.8; // >= 80% of recent SOL volume was buys
 const DIP_TP_BPS = 5000; // take profit +50%
-const DIP_SL_BPS = 800; // stop loss -8%
+const DIP_SL_BPS = 500; // stop loss -5%
 const DIP_MAX_HOLD_SLOTS = 5000;
 
 const BR_MIN_REAL = 3_000_000_000n; // 3 SOL real reserve: first cross
 const BR_SIZE = 10_000_000n; // 0.010 SOL per breadth buy (minimum that counts)
+const BR_MIN_BUY_SHARE = 0.8; // >= 80% of recent SOL volume was buys
 const BR_TP_BPS = 5000; // take profit +50%
 const BR_SL_BPS = 500; // stop loss -5%
 const BR_MAX_HOLD_SLOTS = 3000;
@@ -50,6 +55,8 @@ interface MintMemory {
   prices: Array<[number, number]>;
   /** [slot, real quote reserve lamports] samples. */
   reals: Array<[number, bigint]>;
+  /** [slot, is_buy, sol_amount lamports] samples for buy-flow share. */
+  flow: Array<[number, boolean, bigint]>;
   crossedBreadth: boolean;
   lastBuySlot: number;
 }
@@ -63,7 +70,7 @@ const bought = new Set<string>();
 function mem(mint: string): MintMemory {
   let m = memory.get(mint);
   if (m === undefined) {
-    m = { prices: [], reals: [], crossedBreadth: false, lastBuySlot: -1_000_000_000 };
+    m = { prices: [], reals: [], flow: [], crossedBreadth: false, lastBuySlot: -1_000_000_000 };
     memory.set(mint, m);
   }
   return m;
@@ -81,9 +88,25 @@ function prune(m: MintMemory, slot: number, horizon: number): void {
   const cut = slot - horizon;
   while (m.prices.length > 0 && m.prices[0]![0] < cut) m.prices.shift();
   while (m.reals.length > 0 && m.reals[0]![0] < cut) m.reals.shift();
+  while (m.flow.length > 0 && m.flow[0]![0] < cut) m.flow.shift();
   // Keep the arrays bounded even for very chatty mints.
   if (m.prices.length > 600) m.prices.splice(0, m.prices.length - 600);
   if (m.reals.length > 600) m.reals.splice(0, m.reals.length - 600);
+  if (m.flow.length > 600) m.flow.splice(0, m.flow.length - 600);
+}
+
+/** Share of SOL volume that was buys over the last `win` slots (1 when no flow yet). */
+function buyShare(m: MintMemory, slot: number, win: number): number {
+  let buy = 0n;
+  let total = 0n;
+  for (let i = m.flow.length - 1; i >= 0; i--) {
+    const [s, isBuy, sol] = m.flow[i]!;
+    if (s <= slot - win) break;
+    total += sol;
+    if (isBuy) buy += sol;
+  }
+  if (total === 0n) return 1;
+  return Number((buy * 10000n) / total) / 10000;
 }
 
 await runBot({
@@ -101,6 +124,7 @@ await runBot({
       const p = priceOf(curve);
       if (p > 0) m.prices.push([e.slot, p]);
       m.reals.push([e.slot, curve.real_quote_reserves]);
+      m.flow.push([e.slot, e.is_buy, BigInt(e.sol_amount)]);
       prune(m, e.slot, DIP_WINDOW_SLOTS + 200);
     }
 
@@ -193,7 +217,15 @@ await runBot({
             const dipBps = Math.floor(((high - p) / high) * 10000);
             const growthBps =
               oldReal > 0n ? Number(((real - oldReal) * 10000n) / oldReal) : 10000;
-            if (dipBps >= DIP_LO_BPS && dipBps <= DIP_HI_BPS && growthBps >= DIP_GROWTH_BPS) {
+            // Only buy when the recent flow is still buy-dominated: the dev
+            // replay's winning entries had >= 80% buy share; churn (busy
+            // two-sided flow) almost never bounced.
+            if (
+              dipBps >= DIP_LO_BPS &&
+              dipBps <= DIP_HI_BPS &&
+              growthBps >= DIP_GROWTH_BPS &&
+              buyShare(m, slot, 1000) >= DIP_MIN_BUY_SHARE
+            ) {
               const cap = state.maxBuyLamports(mint);
               const spend = DIP_SIZE < cap ? DIP_SIZE : cap;
               if (spend >= MIN_BUY && freeCash > spend + txFee) {
@@ -212,9 +244,10 @@ await runBot({
         // Breadth leg: first cross of 3 SOL real reserve, tiny size.
         if (!m.crossedBreadth && real >= BR_MIN_REAL) m.crossedBreadth = true;
         if (m.crossedBreadth && breadthOpen + breadthQueued < BR_MAX_POSITIONS) {
-          // Only the crossing batch itself buys (fresh cross, not any later dip).
+          // Only the crossing batch itself buys (fresh cross, not any later dip),
+          // and only when the flow is buy-dominated.
           const justCrossed = real >= BR_MIN_REAL && (m.reals.length < 2 || m.reals[m.reals.length - 2]![1] < BR_MIN_REAL);
-          if (justCrossed) {
+          if (justCrossed && buyShare(m, slot, 1000) >= BR_MIN_BUY_SHARE) {
             const cap = state.maxBuyLamports(mint);
             const spend = BR_SIZE < cap ? BR_SIZE : cap;
             if (spend >= MIN_BUY && freeCash > spend + txFee) {

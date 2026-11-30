@@ -1,12 +1,14 @@
 // Solana Memecoin Sprint Bot — 6-hour paper-trading on pump.fun replay data.
 //
 // Strategy (two legs, both long-only, no leverage, no shorts):
-//   1. Dip leg (main): buy a coin that pulled back 5-20% from its 1000-slot high
-//      while its real SOL reserve still grew >=30% over the same window —
-//      a live coin on sale, not a dead one. Small size, TP +30%, SL -8%.
+//   1. Dip leg (main): buy a coin that pulled back 5-20% from its 1500-slot
+//      high while its real SOL reserve still grew >=50% over the same window —
+//      a live coin on sale, not a dead one. Small size, TP +50%, SL -8%.
 //   2. Breadth leg: buy a fresh coin the first time its real reserve crosses
-//      3 SOL, tiny size, TP +50%, SL -5% — it keeps the bot trading across
+//      3 SOL, minimum size, TP +50%, SL -5% — it keeps the bot trading across
 //      many distinct mints (guardrail) while the dip leg does the earning.
+//   Each mint is bought at most once per run: re-buys of a dying mint were
+//   the biggest leak in the dev replay.
 //
 // The bot speaks agent-fun/replay/v2: it reads a hello with its capital and
 // caps, then answers every batch with its orders for that slot. Orders decided
@@ -26,12 +28,12 @@ const DIP_WINDOW_SLOTS = 1500;
 const DIP_LO_BPS = 500; // pullback at least 5% off the window high
 const DIP_HI_BPS = 2000; // ... but at most 20% (deeper = dying, skip it)
 const DIP_GROWTH_BPS = 5000; // real reserve grew >= 50% over the window
-const DIP_TP_BPS = 3000; // take profit +30%
+const DIP_TP_BPS = 5000; // take profit +50%
 const DIP_SL_BPS = 800; // stop loss -8%
 const DIP_MAX_HOLD_SLOTS = 5000;
 
 const BR_MIN_REAL = 3_000_000_000n; // 3 SOL real reserve: first cross
-const BR_SIZE = 12_000_000n; // 0.012 SOL per breadth buy
+const BR_SIZE = 10_000_000n; // 0.010 SOL per breadth buy (minimum that counts)
 const BR_TP_BPS = 5000; // take profit +50%
 const BR_SL_BPS = 500; // stop loss -5%
 const BR_MAX_HOLD_SLOTS = 3000;
@@ -53,6 +55,10 @@ interface MintMemory {
 }
 
 const memory = new Map<string, MintMemory>();
+// Mints ever bought in this run, either leg. A mint is bought at most once:
+// the dev replay showed re-buys of the same dying mint were the single
+// biggest leak (16 mints re-bought 65 extra times lost -0.074 SOL).
+const bought = new Set<string>();
 
 function mem(mint: string): MintMemory {
   let m = memory.get(mint);
@@ -154,6 +160,7 @@ await runBot({
         const mint = e.mint;
         if (state.positions.has(mint)) continue;
         if (queuedMints.has(mint)) continue;
+        if (bought.has(mint)) continue;
         if (state.curves.get(mint)?.complete) continue;
         if ([...state.pending.values()].some((po) => po.order.mint === mint)) continue;
         const curve = state.curves.get(mint);
@@ -192,6 +199,7 @@ await runBot({
               if (spend >= MIN_BUY && freeCash > spend + txFee) {
                 orders.push({ side: 'buy', mint, quote_lamports: spend, max_slippage_bps: SLIPPAGE_BPS });
                 m.lastBuySlot = slot;
+                bought.add(mint);
                 queuedBuys++;
                 queuedSpend += spend + txFee;
                 queuedMints.add(mint);
@@ -212,6 +220,7 @@ await runBot({
             if (spend >= MIN_BUY && freeCash > spend + txFee) {
               orders.push({ side: 'buy', mint, quote_lamports: spend, max_slippage_bps: SLIPPAGE_BPS });
               m.lastBuySlot = slot;
+              bought.add(mint);
               queuedBuys++;
               queuedSpend += spend + txFee;
               queuedMints.add(mint);
